@@ -130,6 +130,25 @@ def get_headers():
         'Content-Type': 'application/json'
     }
 
+# === HTTP SESSION ===
+CONNECT_TIMEOUT = 10
+REQUEST_TIMEOUT = (CONNECT_TIMEOUT, 60)
+AGENT_TIMEOUT = (CONNECT_TIMEOUT, 300)   # blockingContinue returns only after the full agent reply
+STREAM_TIMEOUT = (CONNECT_TIMEOUT, 300)  # max wait between streamed chunks
+
+_http = None
+
+def get_http():
+    """Return a shared requests.Session with auth headers set once (created lazily)."""
+    global _http
+    if _http is None:
+        headers = get_headers()
+        if not headers:
+            return None
+        _http = requests.Session()
+        _http.headers.update(headers)
+    return _http
+
 # === DTG (Date-Time Group) ===
 def get_dtg():
     """Get current timestamp in DTG format (YYYYMMMdd @HHMMss.f DAY)."""
@@ -139,15 +158,15 @@ def get_dtg():
 # === SESSION OPERATIONS ===
 def create_session():
     """Create a new conversation session with the Agent."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/sessions'
     params = {'preview': 'true'}
     body = {}  # Empty body = use latest published agent version
 
-    resp = requests.post(url, headers=headers, json=body, params=params)
+    resp = http.post(url, json=body, params=params, timeout=REQUEST_TIMEOUT)
     if resp.status_code in (200, 201):
         session = resp.json()
         session_rid = session.get('rid', 'N/A')
@@ -160,8 +179,8 @@ def create_session():
 
 def send_message(session_rid, message):
     """Send a message and get response (blocking mode)."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/sessions/{session_rid}/blockingContinue'
@@ -175,7 +194,7 @@ def send_message(session_rid, message):
         'sessionTraceId': trace_id
     }
 
-    resp = requests.post(url, headers=headers, json=body, params=params)
+    resp = http.post(url, json=body, params=params, timeout=AGENT_TIMEOUT)
     if resp.status_code == 200:
         return resp.json()
     else:
@@ -189,8 +208,8 @@ def send_message_streaming(session_rid, message):
     The stream is raw chunked bytes of markdown -- NOT standard SSE.
     Token count requires a separate Content.get() call after stream completes.
     """
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/sessions/{session_rid}/streamingContinue'
@@ -208,7 +227,7 @@ def send_message_streaming(session_rid, message):
 
     full_response = ''
     try:
-        with requests.post(url, headers=headers, json=body, params=params, stream=True) as resp:
+        with http.post(url, json=body, params=params, stream=True, timeout=STREAM_TIMEOUT) as resp:
             if resp.status_code != 200:
                 print(f"ERROR streaming message: {resp.status_code}")
                 print(resp.text[:500])
@@ -226,7 +245,7 @@ def send_message_streaming(session_rid, message):
     tokens = 'N/A'
     try:
         content_url = f'{get_api_base()}/sessions/{session_rid}/content'
-        content_resp = requests.get(content_url, headers=get_headers(), params={'preview': 'true'})
+        content_resp = http.get(content_url, params={'preview': 'true'}, timeout=REQUEST_TIMEOUT)
         if content_resp.status_code == 200:
             content = content_resp.json()
             exchanges = content.get('exchanges', [])
@@ -247,13 +266,13 @@ def send_message_streaming(session_rid, message):
 
 def list_sessions():
     """List all conversation sessions."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/sessions'
     params = {'preview': 'true'}
-    resp = requests.get(url, headers=headers, params=params)
+    resp = http.get(url, params=params, timeout=REQUEST_TIMEOUT)
     if resp.status_code == 200:
         data = resp.json()
         return data.get('data', [])
@@ -264,8 +283,8 @@ def list_sessions():
 
 def get_status():
     """Check connection to AIP Agent."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return False
 
     dtg = get_dtg()
@@ -277,7 +296,7 @@ def get_status():
 
     url = f'{get_api_base()}/sessions'
     params = {'preview': 'true'}
-    resp = requests.get(url, headers=headers, params=params)
+    resp = http.get(url, params=params, timeout=REQUEST_TIMEOUT)
     if resp.status_code == 200:
         sessions = resp.json().get('data', [])
         print(f"  Connection: ONLINE")
