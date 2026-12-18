@@ -46,6 +46,7 @@ import sys
 import io
 import json
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 # === UNICODE FIX (Windows) ===
@@ -127,6 +128,23 @@ def get_headers():
         'Content-Type': 'application/json'
     }
 
+# === HTTP SESSION ===
+CONNECT_TIMEOUT = 10
+REQUEST_TIMEOUT = (CONNECT_TIMEOUT, 60)
+
+_http = None
+
+def get_http():
+    """Return a shared requests.Session with auth headers set once (created lazily)."""
+    global _http
+    if _http is None:
+        headers = get_headers()
+        if not headers:
+            return None
+        _http = requests.Session()
+        _http.headers.update(headers)
+    return _http
+
 # === DTG ===
 def get_dtg():
     """Get current timestamp in DTG format."""
@@ -134,32 +152,39 @@ def get_dtg():
     return now.strftime('%Y%b%d @%H%M%S.') + str(now.microsecond // 100000) + now.strftime(' %a').upper()
 
 # === MEMORY OPERATIONS ===
-def list_memories(max_results=50):
-    """List all Memory Objects (sorted by timestamp, newest first)."""
-    headers = get_headers()
-    if not headers:
-        return None
-
+def _fetch_memories(http, max_results):
+    """GET Memory Objects. Returns (objects sorted newest first, or None on error; response)."""
     url = f'{get_api_base()}/objects/{CONFIG["memory_type"]}'
     params = {'pageSize': max_results}
 
-    resp = requests.get(url, headers=headers, params=params)
-    if resp.status_code == 200:
-        data = resp.json()
-        objects = data.get('data', [])
-        # Sort by timestamp descending (newest first) in Python
-        # NOTE: orderBy param may return HTTP 400 on some object types
-        objects.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
-        return objects
-    else:
-        print(f"ERROR: {resp.status_code}")
-        print(resp.text[:500])
+    resp = http.get(url, params=params, timeout=REQUEST_TIMEOUT)
+    if resp.status_code != 200:
+        return None, resp
+    objects = resp.json().get('data', [])
+    # Sort by timestamp descending (newest first) in Python
+    # NOTE: orderBy param may return HTTP 400 on some object types
+    objects.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
+    return objects, resp
+
+def _print_error(resp):
+    print(f"ERROR: {resp.status_code}")
+    print(resp.text[:500])
+
+def list_memories(max_results=50):
+    """List all Memory Objects (sorted by timestamp, newest first)."""
+    http = get_http()
+    if not http:
         return None
+
+    objects, resp = _fetch_memories(http, max_results)
+    if objects is None:
+        _print_error(resp)
+    return objects
 
 def search_memories(keyword):
     """Search Memory Objects by content keyword."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/objects/{CONFIG["memory_type"]}/search'
@@ -171,7 +196,7 @@ def search_memories(keyword):
         }
     }
 
-    resp = requests.post(url, headers=headers, json=body)
+    resp = http.post(url, json=body, timeout=REQUEST_TIMEOUT)
     if resp.status_code == 200:
         data = resp.json()
         return data.get('data', [])
@@ -182,8 +207,8 @@ def search_memories(keyword):
 
 def create_memory(content, sender='CLI Agent'):
     """Create a Memory Object via Ontology Action."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/actions/{CONFIG["create_action"]}/apply'
@@ -199,7 +224,7 @@ def create_memory(content, sender='CLI Agent'):
         }
     }
 
-    resp = requests.post(url, headers=headers, json=body)
+    resp = http.post(url, json=body, timeout=REQUEST_TIMEOUT)
     if resp.status_code in (200, 201, 204):
         print(f"SUCCESS: Memory created")
         print(f"  DTG: {dtg}")
@@ -223,8 +248,8 @@ def create_memory(content, sender='CLI Agent'):
 
 def delete_memory(primary_key):
     """Delete a Memory Object by primary key."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     url = f'{get_api_base()}/actions/{CONFIG["delete_action"]}/apply'
@@ -234,7 +259,7 @@ def delete_memory(primary_key):
         }
     }
 
-    resp = requests.post(url, headers=headers, json=body)
+    resp = http.post(url, json=body, timeout=REQUEST_TIMEOUT)
     if resp.status_code in (200, 201, 204):
         print(f"SUCCESS: Memory deleted")
         print(f"  Primary Key: {primary_key}")
@@ -246,8 +271,8 @@ def delete_memory(primary_key):
 
 def get_status():
     """Get connection status and ontology summary."""
-    headers = get_headers()
-    if not headers:
+    http = get_http()
+    if not http:
         return None
 
     dtg = get_dtg()
@@ -256,7 +281,7 @@ def get_status():
     print("=" * 70)
 
     # Test connection
-    resp = requests.get(f'{CONFIG["host"]}/api/v2/ontologies/{CONFIG["ontology_api"]}', headers=headers)
+    resp = http.get(get_api_base(), timeout=REQUEST_TIMEOUT)
     if resp.status_code == 200:
         ont = resp.json()
         print(f"  Connection: ONLINE")
@@ -268,15 +293,23 @@ def get_status():
         print(f"  Check: VPN split tunneling (python.exe may need to be excluded)")
         return False
 
+    # Independent summary fetches run concurrently; results print in fixed order
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        memories_future = pool.submit(_fetch_memories, http, 200)
+        types_future = pool.submit(http.get, f'{get_api_base()}/objectTypes', timeout=REQUEST_TIMEOUT)
+        actions_future = pool.submit(http.get, f'{get_api_base()}/actionTypes', timeout=REQUEST_TIMEOUT)
+
     # Count memories
-    memories = list_memories(200)
+    memories, mem_resp = memories_future.result()
     if memories is not None:
         print(f"  Memory Objects: {len(memories)}")
         if memories:
             print(f"  Latest Memory: {memories[0].get('content', 'N/A')[:80]}")
+    else:
+        _print_error(mem_resp)
 
     # Count object types
-    resp2 = requests.get(f'{get_api_base()}/objectTypes', headers=headers)
+    resp2 = types_future.result()
     if resp2.status_code == 200:
         types = resp2.json().get('data', [])
         print(f"  Object Types: {len(types)}")
@@ -284,7 +317,7 @@ def get_status():
             print(f"    - {t.get('displayName', 'N/A')} ({t.get('apiName', 'N/A')})")
 
     # Count actions
-    resp3 = requests.get(f'{get_api_base()}/actionTypes', headers=headers)
+    resp3 = actions_future.result()
     if resp3.status_code == 200:
         actions = resp3.json().get('data', [])
         print(f"  Action Types: {len(actions)}")
